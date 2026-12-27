@@ -1,0 +1,59 @@
+name: HIDO Autopilot (tick + render)
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: hido-autopilot
+  cancel-in-progress: false
+
+jobs:
+  autopilot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout worker code
+        uses: actions/checkout@v4
+
+      - name: Autopilot tick (hido.com.tr)
+        env:
+          HIDO_BASE_URL: https://hido.com.tr
+          HIDO_WORKER_HMAC_SECRET: ${{ secrets.HIDO_WORKER_HMAC_SECRET }}
+        run: |
+          set -e
+          TASK="media_full_autopilot"
+          TS=$(date +%s)
+          SIG=$(printf '%s' "${TASK}|${TS}" | openssl dgst -sha256 -hmac "$HIDO_WORKER_HMAC_SECRET" | awk '{print $NF}')
+          echo "Ticking ${HIDO_BASE_URL}/cron.php?task=${TASK} (ts=${TS})"
+          RESP=$(curl -fsS -m 120 -H "X-Hido-Ts: ${TS}" -H "X-Hido-Sig: ${SIG}" "${HIDO_BASE_URL}/cron.php?task=${TASK}" 2>&1) || {
+            echo "tick failed (non-fatal): $RESP"
+            exit 0
+          }
+          echo "$RESP"
+
+      - name: Install FFmpeg and DejaVu fonts
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fonts-dejavu-core
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Python dependencies
+        run: pip install -q edge-tts Pillow
+
+      - name: Pull pending render jobs and upload MP4
+        env:
+          HIDO_BASE_URL: https://hido.com.tr
+          HIDO_WORKER_HMAC_SECRET: ${{ secrets.HIDO_WORKER_HMAC_SECRET }}
+          HIDO_WORKER_NAME: github-actions-autopilot
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_IMAGE_MODEL: ${{ vars.GEMINI_IMAGE_MODEL || 'gemini-nano-banana-2.1' }}
+          PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
+          PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
+        run: |
+          python pull_worker.py --once --max-jobs 2 --cleanup
