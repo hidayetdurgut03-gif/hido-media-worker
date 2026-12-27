@@ -307,52 +307,200 @@ def extract_clean_keywords(text: str, max_words: int = 6) -> str:
     return " ".join(words[:max_words]) or "nature landscape"
 
 
+_STOCK_THEME_POOLS: Dict[str, List[str]] = {
+    "ai_tech_cyber": [
+        "cyber security", "server room", "data center", "computer code screen",
+        "hacker typing dark", "network cables", "digital technology abstract",
+        "laptop night", "circuit board macro", "city night timelapse",
+    ],
+    "finance_economy": [
+        "stock market chart", "city skyline night", "office finance team",
+        "global economy", "banking skyscraper", "trading screen",
+        "business meeting modern", "digital payment",
+    ],
+    "science_discovery": [
+        "space galaxy", "science laboratory", "microscope research",
+        "astronomy telescope", "rocket launch", "quantum technology",
+        "earth from space",
+    ],
+    "nature_documentary": [
+        "aerial forest", "ocean waves", "mountain timelapse",
+        "wildlife nature", "rainforest fog", "sunset clouds",
+    ],
+    "world_culture": [
+        "historic architecture", "istanbul aerial", "ancient city",
+        "museum gallery", "cultural festival", "street market night",
+    ],
+}
+
+
+def build_stock_queries(sc: Dict[str, Any], category: str, title: str, scene_idx: int) -> List[str]:
+    """Build ordered English stock-video queries from scene prompt + rotating category themes."""
+    queries: List[str] = []
+    vp = str(sc.get("visual_prompt") or "").strip()
+    if vp:
+        kw = extract_clean_keywords(vp, 4)
+        if kw and kw != "nature landscape":
+            queries.append(kw)
+    pool = _STOCK_THEME_POOLS.get(category) or _STOCK_THEME_POOLS["ai_tech_cyber"]
+    n = len(pool)
+    start = ((max(1, scene_idx) - 1) * 2) % n
+    for off in range(4):
+        q = pool[(start + off) % n]
+        if q.lower() not in [x.lower() for x in queries]:
+            queries.append(q)
+    return queries[:5]
+
+
+def _download_stock_mp4(url: str, dest: Path, ua: str, max_bytes: int = 40 * 1024 * 1024) -> bool:
+    """Download a stock MP4 with size cap (40 MB) and ftyp magic verification."""
+    req = urllib.request.Request(url, headers={"User-Agent": ua})
+    written = 0
+    head = b""
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with urllib.request.urlopen(req, timeout=40) as vr:
+            with open(dest, "wb") as fh:
+                while True:
+                    chunk = vr.read(65536)
+                    if not chunk:
+                        break
+                    if len(head) < 16:
+                        head += chunk[: 16 - len(head)]
+                        if len(head) >= 8 and head[4:8] != b"ftyp":
+                            fh.close()
+                            dest.unlink(missing_ok=True)
+                            return False
+                    written += len(chunk)
+                    if written > max_bytes:
+                        fh.close()
+                        dest.unlink(missing_ok=True)
+                        return False
+                    fh.write(chunk)
+        if written < 50000 or len(head) < 8 or head[4:8] != b"ftyp":
+            dest.unlink(missing_ok=True)
+            return False
+        return True
+    except Exception:
+        try:
+            dest.unlink(missing_ok=True)
+        except Exception:
+            pass
+        return False
+
+
+def fetch_stock_clips(
+    queries: List[str],
+    count: int,
+    orientation: str,
+    out_dir: Path,
+    used_ids: set,
+) -> List[Path]:
+    """Fetch multiple unique HD stock MP4 clips (Pexels -> Pixabay) avoiding repeats via used_ids."""
+    if count <= 0 or not queries:
+        return []
+    ua = "Mozilla/5.0 (compatible; HIDO-VideoStudio/2026)"
+    pexels_key = os.getenv("PEXELS_API_KEY", "").strip()
+    pixabay_key = os.getenv("PIXABAY_API_KEY", "").strip()
+    if not pexels_key and not pixabay_key:
+        return []
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    clips: List[Path] = []
+    is_port = orientation == "portrait"
+
+    def _pick_pexels_file(files: List[Dict[str, Any]]) -> Optional[str]:
+        candidates = []
+        for f in files:
+            if not isinstance(f, dict) or str(f.get("file_type") or "") != "video/mp4":
+                continue
+            link = str(f.get("link") or "")
+            if not link:
+                continue
+            w = int(f.get("width") or 0)
+            h = int(f.get("height") or 0)
+            main_dim = h if is_port else w
+            if 960 <= main_dim <= 2560:
+                candidates.append((abs(main_dim - 1920), link))
+        if not candidates:
+            return None
+        candidates.sort(key=lambda x: x[0])
+        return candidates[0][1]
+
+    # 1. Pexels API
+    if pexels_key:
+        for q in queries:
+            if len(clips) >= count:
+                break
+            try:
+                url = f"https://api.pexels.com/videos/search?query={urllib.parse.quote(q)}&orientation={orientation}&per_page=15&size=medium"
+                req = urllib.request.Request(url, headers={"Authorization": pexels_key, "User-Agent": ua})
+                with urllib.request.urlopen(req, timeout=15) as r:
+                    data = json.loads(r.read().decode("utf-8"))
+                for v in data.get("videos", []):
+                    if len(clips) >= count:
+                        break
+                    vid_id = f"px_{v.get('id')}"
+                    if not v.get("id") or vid_id in used_ids:
+                        continue
+                    if float(v.get("duration") or 0) < 4.0:
+                        continue
+                    link = _pick_pexels_file(v.get("video_files") or [])
+                    if not link:
+                        continue
+                    dest = out_dir / f"{vid_id}.mp4"
+                    if _download_stock_mp4(link, dest, ua):
+                        used_ids.add(vid_id)
+                        clips.append(dest)
+            except Exception:
+                continue
+
+    # 2. Pixabay API fallback
+    if pixabay_key and len(clips) < count:
+        for q in queries:
+            if len(clips) >= count:
+                break
+            try:
+                url = f"https://pixabay.com/api/videos/?key={urllib.parse.quote(pixabay_key)}&q={urllib.parse.quote(q)}&per_page=15"
+                req = urllib.request.Request(url, headers={"User-Agent": ua})
+                with urllib.request.urlopen(req, timeout=15) as r:
+                    data = json.loads(r.read().decode("utf-8"))
+                for hit in data.get("hits", []):
+                    if len(clips) >= count:
+                        break
+                    vid_id = f"pb_{hit.get('id')}"
+                    if not hit.get("id") or vid_id in used_ids:
+                        continue
+                    if float(hit.get("duration") or 0) < 4.0:
+                        continue
+                    vids = hit.get("videos") or {}
+                    link = (vids.get("large") or {}).get("url") or (vids.get("medium") or {}).get("url")
+                    if not link:
+                        continue
+                    dest = out_dir / f"{vid_id}.mp4"
+                    if _download_stock_mp4(str(link), dest, ua):
+                        used_ids.add(vid_id)
+                        clips.append(dest)
+            except Exception:
+                continue
+
+    return clips
+
+
 def fetch_free_stock_video(query: str, out_mp4: Path, orientation: str = "landscape", category: str = "") -> Optional[Path]:
-    """Tier 2: Free HD stock footage via Pexels / Pixabay (when env key set) or zero-key NASA 4K video API."""
+    """Tier 2 (compat wrapper): Free HD stock footage via Pexels / Pixabay or zero-key NASA 4K API."""
     q = extract_clean_keywords(query, 4)
     ua = "Mozilla/5.0 (compatible; HIDO-VideoStudio/2026)"
 
-    # 1. Pexels API (free key)
-    pexels_key = os.getenv("PEXELS_API_KEY", "").strip()
-    if pexels_key:
+    clips = fetch_stock_clips([q], 1, orientation, out_mp4.parent, set())
+    if clips:
         try:
-            url = f"https://api.pexels.com/videos/search?query={urllib.parse.quote(q)}&orientation={orientation}&per_page=3&size=medium"
-            req = urllib.request.Request(url, headers={"Authorization": pexels_key, "User-Agent": ua})
-            with urllib.request.urlopen(req, timeout=15) as r:
-                data = json.loads(r.read().decode("utf-8"))
-            for v in data.get("videos", []):
-                files = sorted(v.get("video_files", []), key=lambda f: abs((f.get("width") or 0) - 1280))
-                if files and files[0].get("link"):
-                    vreq = urllib.request.Request(files[0]["link"], headers={"User-Agent": ua})
-                    with urllib.request.urlopen(vreq, timeout=35) as vr:
-                        b = vr.read()
-                    if len(b) > 50000:
-                        out_mp4.write_bytes(b)
-                        return out_mp4
+            shutil.move(str(clips[0]), str(out_mp4))
+            return out_mp4
         except Exception:
-            pass
+            return clips[0]
 
-    # 2. Pixabay API (free key)
-    pixabay_key = os.getenv("PIXABAY_API_KEY", "").strip()
-    if pixabay_key:
-        try:
-            url = f"https://pixabay.com/api/videos/?key={urllib.parse.quote(pixabay_key)}&q={urllib.parse.quote(q)}&per_page=3"
-            req = urllib.request.Request(url, headers={"User-Agent": ua})
-            with urllib.request.urlopen(req, timeout=15) as r:
-                data = json.loads(r.read().decode("utf-8"))
-            for hit in data.get("hits", []):
-                link = (hit.get("videos") or {}).get("medium", {}).get("url") or (hit.get("videos") or {}).get("large", {}).get("url")
-                if link:
-                    vreq = urllib.request.Request(link, headers={"User-Agent": ua})
-                    with urllib.request.urlopen(vreq, timeout=35) as vr:
-                        b = vr.read()
-                    if len(b) > 50000:
-                        out_mp4.write_bytes(b)
-                        return out_mp4
-        except Exception:
-            pass
-
-    # 3. Zero-key NASA 4K public-domain video API for science_discovery
+    # Zero-key NASA 4K public-domain video API for science_discovery
     if category == "science_discovery":
         try:
             url = f"https://images-api.nasa.gov/search?q={urllib.parse.quote(q)}&media_type=video&page_size=3"
@@ -366,16 +514,121 @@ def fetch_free_stock_video(query: str, out_mp4: Path, orientation: str = "landsc
                 with urllib.request.urlopen(urllib.request.Request(href, headers={"User-Agent": ua}), timeout=12) as ar:
                     assets = json.loads(ar.read().decode("utf-8"))
                 mp4s = [a for a in assets if isinstance(a, str) and a.lower().endswith("~medium.mp4")] or [a for a in assets if isinstance(a, str) and a.lower().endswith(".mp4")]
-                if mp4s:
-                    with urllib.request.urlopen(urllib.request.Request(mp4s[0], headers={"User-Agent": ua}), timeout=35) as vr:
-                        b = vr.read()
-                    if len(b) > 50000:
-                        out_mp4.write_bytes(b)
-                        return out_mp4
+                if mp4s and _download_stock_mp4(mp4s[0], out_mp4, ua):
+                    return out_mp4
         except Exception:
             pass
 
     return None
+
+
+def _resolve_bold_font() -> Optional[str]:
+    for cand in (
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "C:/Windows/Fonts/segoeuib.ttf",
+        "C:/Windows/Fonts/arialbd.ttf",
+    ):
+        if os.path.isfile(cand):
+            return cand
+    return None
+
+
+def _escape_ffmpeg_filter_path(path_str: str) -> str:
+    return path_str.replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+
+
+def _build_shot_durations(total_dur: float, seed: int) -> List[float]:
+    """Split a scene duration into 2..6 rhythmic shots (~2.4-3.8s each) summing exactly to total_dur."""
+    rng = random.Random(seed)
+    n_shots = max(2, min(6, int(math.ceil(total_dur / 3.2))))
+    if total_dur < 5.0:
+        n_shots = 2
+    weights = [rng.uniform(2.4, 3.8) for _ in range(n_shots)]
+    s = sum(weights)
+    durs = [round(total_dur * (w / s), 2) for w in weights]
+    diff = round(total_dur - sum(durs), 2)
+    durs[-1] = round(max(1.5, durs[-1] + diff), 2)
+    return durs
+
+
+def _build_cinematic_shot_vf(width: int, height: int, shot_dur: float, shot_idx: int, is_long_16_9: bool) -> str:
+    """Slow camera drift + teal/orange grade + vignette + optional 2.35:1 letterbox + clean fades."""
+    sw = int(round(width * 1.12 / 2)) * 2
+    sh = int(round(height * 1.12 / 2)) * 2
+    mode = shot_idx % 3
+    if mode == 0:
+        crop_expr = f"crop={width}:{height}:x='(iw-{width})/2 + (iw-{width})/2*sin(t*0.35)':y='(ih-{height})/2'"
+    elif mode == 1:
+        crop_expr = f"crop={width}:{height}:x='(iw-{width})/2 - (iw-{width})/2*sin(t*0.35)':y='(ih-{height})/2'"
+    else:
+        crop_expr = f"crop={width}:{height}:x='(iw-{width})/2':y='(ih-{height})/2 + (ih-{height})/2*sin(t*0.30)'"
+
+    parts = [
+        f"scale={sw}:{sh}:force_original_aspect_ratio=increase",
+        crop_expr,
+        "fps=30",
+        "eq=contrast=1.08:saturation=0.92:brightness=-0.02",
+        "colorbalance=rs=-0.04:bs=0.05:rh=0.04:bh=-0.03",
+        "vignette=PI/5",
+    ]
+    if is_long_16_9:
+        parts.append("drawbox=x=0:y=0:w=iw:h=ih*0.12:color=black:t=fill")
+        parts.append("drawbox=x=0:y=ih*0.88:w=iw:h=ih*0.12:color=black:t=fill")
+    fade_out_st = max(0.3, shot_dur - 0.25)
+    parts.append(f"fade=t=in:st=0:d=0.25,fade=t=out:st={fade_out_st:.2f}:d=0.25")
+    parts.append("format=yuv420p")
+    return ",".join(parts)
+
+
+def _build_text_overlay_vf(
+    text: str,
+    is_title_card: bool,
+    width: int,
+    height: int,
+    tmp_path: Path,
+    scene_idx: int,
+    font_path: Optional[str],
+    is_long_16_9: bool,
+) -> Optional[str]:
+    """Build a safe drawtext overlay using textfile= (no quoting injection)."""
+    clean = " ".join((text or "").strip().split())
+    if not clean or not font_path:
+        return None
+    if is_title_card:
+        # Wrap long titles to 2 lines cleanly
+        words = clean.split()
+        if len(words) > 4:
+            mid = len(words) // 2
+            clean = " ".join(words[:mid]) + "\n" + " ".join(words[mid:])
+        font_sz = max(32, int(round(height * (0.052 if width > height else 0.034))))
+        txt_file = tmp_path / f"overlay_title_{scene_idx:02d}.txt"
+        txt_file.write_text(clean, encoding="utf-8", newline="\n")
+        esc_font = _escape_ffmpeg_filter_path(font_path)
+        esc_txt = _escape_ffmpeg_filter_path(str(txt_file))
+        alpha_expr = "if(lt(t,0.4),t/0.4,if(lt(t,2.0),1,if(lt(t,2.5),(2.5-t)/0.5,0)))"
+        return (
+            f"drawtext=fontfile='{esc_font}':textfile='{esc_txt}':reload=0:"
+            f"fontsize={font_sz}:fontcolor=white:line_spacing=10:"
+            f"box=1:boxcolor=black@0.48:boxborderw=22:"
+            f"x=(w-text_w)/2:y=(h-text_h)/2:alpha='{alpha_expr}'"
+        )
+    # Lower-third key phrase: first <=6 words
+    phrase = " ".join(clean.split()[:6])
+    font_sz = max(24, int(round(height * (0.034 if width > height else 0.024))))
+    txt_file = tmp_path / f"overlay_lt_{scene_idx:02d}.txt"
+    txt_file.write_text(phrase, encoding="utf-8")
+    esc_font = _escape_ffmpeg_filter_path(font_path)
+    esc_txt = _escape_ffmpeg_filter_path(str(txt_file))
+    y_pos = "h*0.79-text_h" if is_long_16_9 else "h*0.84-text_h"
+    x_pos = "if(lt(t,0.35),w*0.04-(1-t/0.35)*60,w*0.04)"
+    alpha_expr = "if(lt(t,0.35),t/0.35,if(lt(t,2.1),1,if(lt(t,2.5),(2.5-t)/0.4,0)))"
+    return (
+        f"drawtext=fontfile='{esc_font}':textfile='{esc_txt}':reload=0:"
+        f"fontsize={font_sz}:fontcolor=white:"
+        f"box=1:boxcolor=0x0f172a@0.72:boxborderw=14:"
+        f"x='{x_pos}':y={y_pos}:alpha='{alpha_expr}'"
+    )
 
 
 _GEMINI_IMAGE_QUOTA_EXHAUSTED = False
@@ -719,9 +972,14 @@ def render_manifest_to_mp4(manifest: Dict[str, Any], output_dir: Path) -> Dict[s
     gemini_visuals_count = 0
     ai_visuals_count = 0
     stock_videos_count = 0
+    stock_shots_count = 0
+    title_overlays = 0
     hosting_audio_count = 0
     hosting_clip_count = 0
     fallback_count = 0
+    used_stock_ids: set = set()
+    bold_font = _resolve_bold_font()
+    is_long_16_9 = (width > height and str(manifest.get("format") or "long_16_9") in ("long_16_9", "doc_4k"))
     prev_interaction_id: Optional[str] = None
     gemini_models_used: List[str] = []
 
@@ -760,7 +1018,7 @@ def render_manifest_to_mp4(manifest: Dict[str, Any], output_dir: Path) -> Dict[s
             vtt_lines += [f"{fmt_ts(cursor, '.')} --> {fmt_ts(cursor + dur - 0.12, '.')}", narration or title, ""]
             cursor += dur
 
-            # 2. 4-Tier Visual Acquisition
+            # 2. Cinematic Multi-Shot Visual Acquisition
             clip_path = tmp_path / f"scene_{idx:02d}.mp4"
             src_video = sc.get("video_path")
             src_image = sc.get("image_path")
@@ -773,29 +1031,91 @@ def render_manifest_to_mp4(manifest: Dict[str, Any], output_dir: Path) -> Dict[s
                 dl_img = fetch_remote_asset(str(sc.get("image_url")), tmp_path / f"scene_{idx:02d}_host_img.png", "image")
                 if dl_img:
                     src_image = str(dl_img)
-            stock_mp4 = tmp_path / f"scene_{idx:02d}_stock.mp4"
-            use_video_path: Optional[Path] = None
 
-            if src_video and os.path.isfile(src_video):
-                use_video_path = Path(src_video)
-            elif category not in ("cartoon_tech", "kids_education"):
+            shot_durs = _build_shot_durations(dur, base_seed + idx * 17)
+            use_video_path: Optional[Path] = Path(src_video) if (src_video and os.path.isfile(src_video)) else None
+            stock_clips: List[Path] = []
+            if not use_video_path and category not in ("cartoon_tech", "kids_education"):
                 orient = "portrait" if is_vert else "landscape"
-                got_stock = fetch_free_stock_video(str(sc.get("visual_prompt") or title), stock_mp4, orient, category)
-                if got_stock:
-                    use_video_path = got_stock
-                    stock_videos_count += 1
+                queries = build_stock_queries(sc, category, title, idx)
+                stock_clips = fetch_stock_clips(queries, len(shot_durs), orient, tmp_path / "stock_pool", used_stock_ids)
+                if not stock_clips and category == "science_discovery":
+                    nasa_one = fetch_free_stock_video(str(sc.get("visual_prompt") or title), tmp_path / f"scene_{idx:02d}_nasa.mp4", orient, category)
+                    if nasa_one:
+                        stock_clips = [nasa_one]
+                if stock_clips:
+                    stock_videos_count += len(stock_clips)
 
-            if use_video_path:
+            multi_shot_video: Optional[Path] = None
+            overlay_vf: Optional[str] = None
+
+            if stock_clips:
+                shot_files: List[Path] = []
+                rng = random.Random(base_seed + idx * 31)
+                for s_i, s_dur in enumerate(shot_durs):
+                    src_c = stock_clips[s_i % len(stock_clips)]
+                    try:
+                        c_dur = probe_duration(src_c, ffprobe)
+                    except Exception:
+                        c_dur = s_dur
+                    max_off = max(0.0, c_dur - s_dur - 0.2)
+                    off = round(rng.uniform(0.0, max_off), 2) if max_off > 0.1 else 0.0
+                    shot_vf = _build_cinematic_shot_vf(width, height, s_dur, s_i + idx, is_long_16_9)
+                    shot_out = tmp_path / f"scene_{idx:02d}_shot_{s_i:02d}.mp4"
+                    s_cmd = [
+                        ffmpeg, "-y",
+                        "-stream_loop", "-1", "-ss", f"{off:.2f}", "-t", f"{s_dur:.2f}",
+                        "-i", str(src_c),
+                        "-an", "-vf", shot_vf,
+                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", "-r", "30",
+                        str(shot_out),
+                    ]
+                    sp = subprocess.run(s_cmd, capture_output=True, text=True, timeout=120)
+                    if sp.returncode != 0:
+                        raise RuntimeError(f"FFmpeg stok shot #{idx}.{s_i} hatası: {sp.stderr[-250:]}")
+                    shot_files.append(shot_out)
+                    stock_shots_count += 1
+
+                s_cat_txt = tmp_path / f"scene_{idx:02d}_shots.txt"
+                s_cat_txt.write_text("\n".join(f"file '{str(sf).replace(chr(92), '/')}'" for sf in shot_files), encoding="utf-8")
+                multi_shot_video = tmp_path / f"scene_{idx:02d}_multi.mp4"
+                sc_p = subprocess.run(
+                    [ffmpeg, "-y", "-f", "concat", "-safe", "0", "-i", str(s_cat_txt), "-c", "copy", str(multi_shot_video)],
+                    capture_output=True, text=True, timeout=90,
+                )
+                if sc_p.returncode != 0:
+                    raise RuntimeError(f"FFmpeg sahne #{idx} shot concat hatası: {sc_p.stderr[-250:]}")
+                if not show_subtitles:
+                    overlay_vf = _build_text_overlay_vf(
+                        title if idx == 1 else narration, idx == 1, width, height, tmp_path, idx, bold_font, is_long_16_9
+                    )
+                    if overlay_vf:
+                        title_overlays += 1
+
+            if multi_shot_video:
+                vid_input = ["-i", str(multi_shot_video)]
+                vf = overlay_vf if overlay_vf else "format=yuv420p"
+            elif use_video_path:
                 vid_input = ["-stream_loop", "-1", "-i", str(use_video_path)]
-                vf = f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},fps=30,fade=t=in:st=0:d=0.4,fade=t=out:st={max(0.5, dur-0.4):.2f}:d=0.4,format=yuv420p"
+                vf = _build_cinematic_shot_vf(width, height, dur, idx, is_long_16_9)
+                if not show_subtitles:
+                    ov = _build_text_overlay_vf(
+                        title if idx == 1 else narration, idx == 1, width, height, tmp_path, idx, bold_font, is_long_16_9
+                    )
+                    if ov:
+                        vf = f"{vf},{ov}"
+                        title_overlays += 1
             else:
+                # Image fallback (multi-angle Pollinations shots when keyless, single image if src_image/Gemini)
                 raw_img = tmp_path / f"scene_{idx:02d}_raw.jpg"
                 plate_png = tmp_path / f"scene_{idx:02d}_plate.png"
+                angle_plates: List[Path] = []
 
                 if src_image and os.path.isfile(src_image):
                     raw_img = Path(src_image)
                     ai_visuals_count += 1
                     overlay_minimal_cinema_caption(raw_img, plate_png, gen_w, gen_h, idx, len(scenes), narration, pal, show_subtitles=show_subtitles)
+                    angle_plates = [plate_png]
                 else:
                     ai_prompt = build_scene_ai_prompt(sc, pal, title)
                     gem_prompt = ai_prompt
@@ -816,30 +1136,79 @@ def render_manifest_to_mp4(manifest: Dict[str, Any], output_dir: Path) -> Dict[s
                         if gem_model and gem_model not in gemini_models_used:
                             gemini_models_used.append(gem_model)
                         overlay_minimal_cinema_caption(raw_img, plate_png, gen_w, gen_h, idx, len(scenes), narration, pal, show_subtitles=show_subtitles)
+                        angle_plates = [plate_png]
                     else:
-                        if idx > 1:
-                            time.sleep(15.0)  # Respect free Flux anonymous pacing so fallback succeeds
-                        if fetch_ai_scene_image(ai_prompt, raw_img, gen_w, gen_h, seed=base_seed + idx):
-                            ai_visuals_count += 1
-                            overlay_minimal_cinema_caption(raw_img, plate_png, gen_w, gen_h, idx, len(scenes), narration, pal, show_subtitles=show_subtitles)
-                        else:
+                        variants = ["wide establishing shot", "close-up detail", "low angle"]
+                        for v_i, var in enumerate(variants):
+                            if idx > 1 or v_i > 0:
+                                time.sleep(3.0)
+                            v_raw = tmp_path / f"scene_{idx:02d}_v{v_i}.jpg"
+                            v_plate = tmp_path / f"scene_{idx:02d}_v{v_i}.png"
+                            if fetch_ai_scene_image(f"{ai_prompt}, {var}", v_raw, gen_w, gen_h, seed=base_seed + idx * 10 + v_i):
+                                ai_visuals_count += 1
+                                overlay_minimal_cinema_caption(v_raw, v_plate, gen_w, gen_h, idx, len(scenes), narration, pal, show_subtitles=show_subtitles)
+                                angle_plates.append(v_plate)
+                        if not angle_plates:
                             fallback_count += 1
                             render_procedural_fallback_plate(plate_png, gen_w, gen_h, idx, len(scenes), title, narration, pal, show_subtitles=show_subtitles)
+                            angle_plates = [plate_png]
 
-                # Fast, smooth Ken Burns motion on 1280x720 plate -> upscale cleanly to target (1920x1080 or 1080x1920)
-                frames = max(30, int(round(dur * 30)))
-                motion_mode = idx % 4
-                if motion_mode == 1:
-                    zp = f"zoompan=z='min(zoom+0.00055,1.08)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={gen_w}x{gen_h}:fps=30"
-                elif motion_mode == 2:
-                    zp = f"zoompan=z='1.06':x='(iw-iw/zoom)*(on/{frames})':y='ih/2-(ih/zoom/2)':d={frames}:s={gen_w}x{gen_h}:fps=30"
-                elif motion_mode == 3:
-                    zp = f"zoompan=z='if(lte(on,1),1.08,max(1.00,zoom-0.00055))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={gen_w}x{gen_h}:fps=30"
+                if len(angle_plates) > 1:
+                    img_shots: List[Path] = []
+                    per_dur = round(dur / len(angle_plates), 2)
+                    for a_i, ap in enumerate(angle_plates):
+                        ad = per_dur if a_i < len(angle_plates) - 1 else round(max(1.5, dur - per_dur * (len(angle_plates) - 1)), 2)
+                        fr = max(30, int(round(ad * 30)))
+                        mm = (idx + a_i) % 4
+                        if mm == 1:
+                            zp_s = f"zoompan=z='min(zoom+0.0008,1.10)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={fr}:s={gen_w}x{gen_h}:fps=30"
+                        elif mm == 2:
+                            zp_s = f"zoompan=z='1.08':x='(iw-iw/zoom)*(on/{fr})':y='ih/2-(ih/zoom/2)':d={fr}:s={gen_w}x{gen_h}:fps=30"
+                        elif mm == 3:
+                            zp_s = f"zoompan=z='if(lte(on,1),1.10,max(1.00,zoom-0.0008))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={fr}:s={gen_w}x{gen_h}:fps=30"
+                        else:
+                            zp_s = f"zoompan=z='1.08':x='(iw-iw/zoom)*(1-on/{fr})':y='ih/2-(ih/zoom/2)':d={fr}:s={gen_w}x{gen_h}:fps=30"
+                        grade = "eq=contrast=1.08:saturation=0.92:brightness=-0.02,colorbalance=rs=-0.04:bs=0.05:rh=0.04:bh=-0.03,vignette=PI/5"
+                        lbox = ",drawbox=x=0:y=0:w=iw:h=ih*0.12:color=black:t=fill,drawbox=x=0:y=ih*0.88:w=iw:h=ih*0.12:color=black:t=fill" if is_long_16_9 else ""
+                        s_vf = f"{zp_s},scale={width}:{height}:flags=lanczos,{grade}{lbox},fade=t=in:st=0:d=0.25,fade=t=out:st={max(0.3, ad-0.25):.2f}:d=0.25,format=yuv420p"
+                        s_out = tmp_path / f"scene_{idx:02d}_ang_{a_i}.mp4"
+                        ap_proc = subprocess.run([
+                            ffmpeg, "-y", "-i", str(ap),
+                            "-t", f"{ad:.2f}",
+                            "-an", "-vf", s_vf,
+                            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", "-r", "30",
+                            str(s_out),
+                        ], capture_output=True, text=True, timeout=120)
+                        if ap_proc.returncode != 0:
+                            raise RuntimeError(f"FFmpeg açı shot #{idx}.{a_i} hatası: {ap_proc.stderr[-250:]}")
+                        img_shots.append(s_out)
+                    a_cat = tmp_path / f"scene_{idx:02d}_ang.txt"
+                    a_cat.write_text("\n".join(f"file '{str(x).replace(chr(92), '/')}'" for x in img_shots), encoding="utf-8")
+                    ang_multi = tmp_path / f"scene_{idx:02d}_ang_multi.mp4"
+                    subprocess.run([ffmpeg, "-y", "-f", "concat", "-safe", "0", "-i", str(a_cat), "-c", "copy", str(ang_multi)], capture_output=True, text=True, timeout=90, check=True)
+                    vid_input = ["-i", str(ang_multi)]
+                    if not show_subtitles:
+                        ov = _build_text_overlay_vf(title if idx == 1 else narration, idx == 1, width, height, tmp_path, idx, bold_font, is_long_16_9)
+                        if ov:
+                            vf = ov
+                            title_overlays += 1
+                        else:
+                            vf = "format=yuv420p"
+                    else:
+                        vf = "format=yuv420p"
                 else:
-                    zp = f"zoompan=z='1.06':x='(iw-iw/zoom)*(1-on/{frames})':y='ih/2-(ih/zoom/2)':d={frames}:s={gen_w}x{gen_h}:fps=30"
-
-                vid_input = ["-loop", "1", "-i", str(plate_png)]
-                vf = f"{zp},scale={width}:{height}:flags=lanczos,fade=t=in:st=0:d=0.4,fade=t=out:st={max(0.5, dur-0.4):.2f}:d=0.4,format=yuv420p"
+                    frames = max(30, int(round(dur * 30)))
+                    motion_mode = idx % 4
+                    if motion_mode == 1:
+                        zp = f"zoompan=z='min(zoom+0.00055,1.08)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={gen_w}x{gen_h}:fps=30"
+                    elif motion_mode == 2:
+                        zp = f"zoompan=z='1.06':x='(iw-iw/zoom)*(on/{frames})':y='ih/2-(ih/zoom/2)':d={frames}:s={gen_w}x{gen_h}:fps=30"
+                    elif motion_mode == 3:
+                        zp = f"zoompan=z='if(lte(on,1),1.08,max(1.00,zoom-0.00055))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={gen_w}x{gen_h}:fps=30"
+                    else:
+                        zp = f"zoompan=z='1.06':x='(iw-iw/zoom)*(1-on/{frames})':y='ih/2-(ih/zoom/2)':d={frames}:s={gen_w}x{gen_h}:fps=30"
+                    vid_input = ["-loop", "1", "-i", str(angle_plates[0])]
+                    vf = f"{zp},scale={width}:{height}:flags=lanczos,fade=t=in:st=0:d=0.4,fade=t=out:st={max(0.5, dur-0.4):.2f}:d=0.4,format=yuv420p"
 
             if has_sc_audio:
                 cmd = [
@@ -917,6 +1286,8 @@ def render_manifest_to_mp4(manifest: Dict[str, Any], output_dir: Path) -> Dict[s
         "gemini_models_used": gemini_models_used,
         "ai_visuals_count": ai_visuals_count,
         "stock_videos_count": stock_videos_count,
+        "stock_shots_count": stock_shots_count,
+        "title_overlays": title_overlays,
         "hosting_audio_count": hosting_audio_count,
         "hosting_clip_count": hosting_clip_count,
         "fallback_count": fallback_count,
